@@ -1,4 +1,8 @@
 from typing import Optional, List, Callable
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
+import threading
+import time
 import requests
 from requests.exceptions import HTTPError
 from json.decoder import JSONDecodeError
@@ -10,6 +14,96 @@ from tqdm.auto import tqdm
 logging.basicConfig(encoding='utf-8', level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# Throttling settings for all requests made by the package. The Euroleague
+# API sits behind Cloudflare, which answers bursts of requests with
+# 429 Too Many Requests and a `Retry-After` header. Change these with
+# `set_rate_limit()`.
+_RATE_LIMIT = {
+    "min_interval": 1.0,   # minimum seconds between two requests
+    "max_retries": 5,      # retries on 429/503 before giving up
+    "backoff": 5.0,        # first wait (s) when there is no Retry-After
+    "max_wait": 600.0,     # longest single wait (s)
+}
+_RETRY_STATUS = {429, 503}
+_throttle_lock = threading.Lock()
+_last_request_time = 0.0
+
+
+def set_rate_limit(
+    min_interval: Optional[float] = None,
+    max_retries: Optional[int] = None,
+    backoff: Optional[float] = None,
+    max_wait: Optional[float] = None,
+) -> dict:
+    """
+    Configure how the package paces and retries its requests.
+
+    Args:
+
+        min_interval (float, optional): Minimum number of seconds between
+            two consecutive requests. Set to 0 to disable throttling.
+            Defaults to 1.0.
+
+        max_retries (int, optional): How many times to retry a request that
+            was rejected with 429 (Too Many Requests) or 503. Set to 0 to
+            disable retries. Defaults to 5.
+
+        backoff (float, optional): Seconds to wait before the first retry
+            when the server does not send a `Retry-After` header. It doubles
+            on every further retry. Defaults to 5.0.
+
+        max_wait (float, optional): Upper bound, in seconds, for a single
+            wait, including one requested by `Retry-After`. Defaults to 600.
+
+    Returns:
+
+        dict: The settings now in effect.
+    """
+    new_values = {
+        "min_interval": min_interval,
+        "max_retries": max_retries,
+        "backoff": backoff,
+        "max_wait": max_wait,
+    }
+    for key, value in new_values.items():
+        if value is None:
+            continue
+        if value < 0:
+            raise ValueError(f"{key} must be non-negative, got {value}")
+        _RATE_LIMIT[key] = int(value) if key == "max_retries" else value
+    return dict(_RATE_LIMIT)
+
+
+def _wait_for_turn() -> None:
+    """Sleep until at least `min_interval` seconds have passed since the
+    previous request, then mark the current time as the latest request."""
+    global _last_request_time
+    with _throttle_lock:
+        wait = _RATE_LIMIT["min_interval"] - (
+            time.monotonic() - _last_request_time)
+        if wait > 0:
+            time.sleep(wait)
+        _last_request_time = time.monotonic()
+
+
+def _retry_wait(response: requests.models.Response, attempt: int) -> float:
+    """Seconds to wait before retrying a rejected request: the server's
+    `Retry-After` value when present, otherwise exponential backoff."""
+    retry_after = response.headers.get("Retry-After")
+    wait = None
+    if retry_after:
+        try:
+            wait = float(retry_after)
+        except ValueError:
+            try:
+                retry_at = parsedate_to_datetime(retry_after)
+                wait = (retry_at - datetime.now(timezone.utc)).total_seconds()
+            except (TypeError, ValueError):
+                wait = None
+    if wait is None:
+        wait = _RATE_LIMIT["backoff"] * (2 ** attempt)
+    return min(max(wait, 0.0), _RATE_LIMIT["max_wait"])
+
 
 def get_requests(
     url: str,
@@ -19,9 +113,14 @@ def get_requests(
     """
     A wrapper to `requests.get()` which handles unsuccesful requests too.
 
+    Requests are spaced at least `min_interval` seconds apart, and a request
+    rejected with 429 (Too Many Requests) or 503 is retried after the wait
+    the server asks for in `Retry-After` (or an exponential backoff).
+    See `set_rate_limit()` to change these settings.
+
     Args:
 
-        url (str): _description_
+        url (str): The URL of the request.
 
         params (dict, optional): The `params` variables in get requests.
             Defaults to {}.
@@ -31,18 +130,33 @@ def get_requests(
 
     Raises:
 
-        Requests Error: If get request was not succesful
+        Requests Error: If get request was not succesful, including after
+            all retries were used up.
 
     Returns:
 
         requests.models.Response: The response object.
     """
-    r = requests.get(url, params=params, headers=headers, timeout=60)
+    attempt = 0
+    while True:
+        _wait_for_turn()
+        r = requests.get(url, params=params, headers=headers, timeout=60)
 
-    if r.status_code != 200:
-        r.raise_for_status()
+        if (r.status_code in _RETRY_STATUS
+                and attempt < _RATE_LIMIT["max_retries"]):
+            wait = _retry_wait(r, attempt)
+            attempt += 1
+            logger.warning(
+                f"{r.status_code} from {r.url}. Waiting {wait:.0f}s before "
+                f"retry {attempt}/{_RATE_LIMIT['max_retries']}."
+            )
+            time.sleep(wait)
+            continue
 
-    return r
+        if r.status_code != 200:
+            r.raise_for_status()
+
+        return r
 
 
 def raise_error(
