@@ -106,8 +106,11 @@ class EuroLeagueData:
         )
         int_cols = ["Round", "gameCode", "homescore", "awayscore"]
         df[int_cols] = df[int_cols].astype(int)
-        df["played"] = df["played"].astype(
-            bool).replace({"true": True, "false": False})
+        # The XML gives "true"/"false" strings; astype(bool) would turn both
+        # into True, so compare the text instead.
+        df["played"] = (
+            df["played"].astype(str).str.strip().str.lower() == "true"
+        )
         df.sort_values(["gameCode"], ignore_index=True, inplace=True)
         return df
 
