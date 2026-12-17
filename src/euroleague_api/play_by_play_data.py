@@ -90,8 +90,9 @@ class PlayByPlay(EuroLeagueData):
         pbp_df["PLAYTYPE"] = pbp_df["PLAYTYPE"].str.strip()
         pbp_df["MARKERTIME"] = pbp_df["MARKERTIME"].str.strip()
         if include_ishometeam:  # for backward compatibility
-            home_team = data["CodeTeamA"]
-            away_team = data["CodeTeamB"]
+            # The team codes come padded with spaces, like CODETEAM above
+            home_team = data["CodeTeamA"].strip()
+            away_team = data["CodeTeamB"].strip()
             pbp_df["IsHomeTeam"] = np.where(
                 pbp_df["CODETEAM"] == home_team, True,
                 np.where(pbp_df["CODETEAM"] == away_team,
